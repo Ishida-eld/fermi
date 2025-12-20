@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+
+# Generated files
+generated_images/
+temp_assets/
+*.mp4
+*.mp3
+*.wav
+
+# JSON outputs (regenerated each run)
+script.json
+segments.json
+image_generation_requests.json
+
+# Test files
+test_*.py
+test_*.png
+test_*.mp4
+check_*.py
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
