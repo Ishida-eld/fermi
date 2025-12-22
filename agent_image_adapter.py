@@ -173,106 +173,202 @@ class AgentImageAdapter:
                 )
                 # 発言しているキャラクターのみにセリフを付ける
                 if char == speaking_char and char.get("dialogue"):
+                    dialogue_text = char['dialogue']
                     char_desc += (
-                        f", CRITICAL: ONLY {char['name']} speaks, "
-                        f"ONLY {char['name']} has speech bubble, "
-                        f"speech bubble text: \"{char['dialogue']}\", "
-                        f"DO NOT add speech bubbles to other characters, "
-                        f"DO NOT create new dialogue"
+                        f", CRITICAL: {char['name']} is speaking with a speech bubble, "
+                        f"comic speech bubble containing EXACT text: '{dialogue_text}'"
                     )
                 char_parts.append(char_desc)
             
             char_section = ", ".join(char_parts) + ", facing each other, dynamic conversation composition"
         
         # 5. 吹き出し配置
-        bubble_section = "manga speech bubbles with Japanese text, distributed across frame width, natural layout"
+        # "distributed across frame width"は削除（無理に画面を埋めて重複するのを防ぐため）
+        bubble_section = "manga speech bubbles with Japanese text, natural placement near speaking character"
         
         # 6. プロンプト組み立て
-        prompt = f"{composition}, {background}, {lighting}, {char_section}, {bubble_section}, {style}"
+        # テキスト分裂・重複防止の指示を追加
+        split_instruction = (
+            "If utilizing multiple bubbles, split the dialogue text naturally into chunks across them. "
+            "DO NOT repeat the exact same full text in multiple bubbles relative to the same character. "
+            "Ensure the text flow is natural for a manga."
+        )
+        
+        # テキスト生成を許可（吹き出しのため）
+        prompt = f"{composition}, {background}, {lighting}, {char_section}, {bubble_section}, {split_instruction}, {style}, comic book style, high quality illustration, text inside bubble must be legible Japanese"
         
         return prompt
     
     def _get_detailed_background(self, scene_description: str, characters: List[Dict] = None) -> str:
         """
-        詳細な背景描写を返す
-        説明的なセリフを検出し、背景に図解・イラストを追加
+        インテリジェントな背景生成
+        セリフの意図を分析し、適切な背景を生成
         """
-        # セリフから説明的な内容を検出
-        if characters:
-            dialogues = [c.get("dialogue", "") for c in characters]
-            combined_dialogue = " ".join(dialogues)
+        # scene_descriptionが空文字列の場合、セリフから背景を生成
+        if not scene_description or scene_description == "":
+            # キャラクターがいない場合はシンプルな背景
+            if not characters:
+                return self._get_simple_classroom_background("")
             
-            # 太陽系・惑星の説明
-            if any(word in combined_dialogue for word in ["太陽系", "惑星", "太陽", "地球"]):
-                return (
-                    "BACKGROUND: Large educational illustration filling entire background: "
-                    "detailed solar system diagram with sun at center and planets orbiting, "
-                    "planet names and orbit lines clearly visible, "
-                    "distance labels and scale indicators, "
-                    "colorful infographic style, "
-                    "illustration covers whole background, characters in front of illustration"
-                )
+            # 背景イラストが必要かを判定
+            if not self._should_have_background_illustration(characters):
+                return self._get_simple_classroom_background("")
             
-            # 銀河・宇宙の説明
-            elif any(word in combined_dialogue for word in ["銀河", "宇宙", "光年"]):
-                return (
-                    "BACKGROUND: Large educational illustration filling entire background: "
-                    "detailed galaxy spiral diagram with stars and cosmic elements, "
-                    "distance scale visualization with light-year markers, "
-                    "colorful space infographic, "
-                    "illustration covers whole background, characters in front of illustration"
-                )
+            # セリフの意図を分析
+            intent_type, dialogue = self._analyze_dialogue_intent(characters)
             
-            # 数値・データの説明
-            elif any(word in combined_dialogue for word in ["約", "倍", "%", "数"]):
-                return (
-                    "BACKGROUND: Large educational chart filling entire background: "
-                    "detailed bar chart or graph with clear data visualization, "
-                    "numerical labels and axis markers visible, "
-                    "colorful infographic style, "
-                    "chart covers whole background, characters in front of chart"
-                )
+            # 意図に応じて背景を生成
+            if intent_type == "educational":
+                illustration = self._generate_educational_illustration(dialogue)
+                if illustration:
+                    return illustration
+            elif intent_type == "imagination":
+                illustration = self._generate_imagination_illustration(dialogue)
+                if illustration:
+                    return illustration
             
-            # 化学式・分子の説明
-            elif any(word in combined_dialogue for word in ["化学式", "分子", "CO", "H2O", "O2"]):
-                return (
-                    "BACKGROUND: Large educational illustration filling entire background: "
-                    "detailed molecular structure diagram with atoms and bonds, "
-                    "chemical formulas and element symbols clearly visible, "
-                    "colorful chemistry infographic, "
-                    "illustration covers whole background, characters in front of illustration"
-                )
-            
-            # 生物・細胞の説明
-            elif any(word in combined_dialogue for word in ["細胞", "葉緑体", "クロロフィル", "光合成"]):
-                return (
-                    "BACKGROUND: Large educational illustration filling entire background: "
-                    "detailed plant cell or chloroplast diagram with labeled parts, "
-                    "biological structures and processes clearly illustrated, "
-                    "colorful biology infographic, "
-                    "illustration covers whole background, characters in front of illustration"
-                )
+            # デフォルトはシンプルな背景
+            return self._get_simple_classroom_background("")
         
-        # 黒板シーン
-        if "blackboard" in scene_description.lower():
+        # scene_descriptionが指定されている場合はそのまま使用
+        return scene_description
+    
+    def _should_have_background_illustration(self, characters: List[Dict]) -> bool:
+        """
+        背景イラストが必要かを判定
+        """
+        # セリフを結合
+        dialogue = " ".join([c.get("dialogue", "") for c in characters])
+        
+        # 短い会話（30文字未満）→ 不要
+        if len(dialogue) < 30:
+            return False
+        
+        # 説明的セリフ → 必要
+        if self._is_explanatory_dialogue(dialogue):
+            return True
+        
+        # 想像・思考セリフ → 必要
+        if self._is_imaginative_dialogue(dialogue):
+            return True
+        
+        return False
+    
+    def _is_explanatory_dialogue(self, dialogue: str) -> bool:
+        """説明的なセリフかを判定"""
+        # 長いセリフは基本的に説明とみなす
+        if len(dialogue) > 60:
+            return True
+
+        explanatory_words = [
+            # 説明・解説
+            "つまり", "例えば", "だから", "実は", "なぜなら", "具体的には",
+            "要するに", "簡単に言うと", "言い換えると", "詳しく言うと",
+            # 科学的説明
+            "という", "によって", "を使って", "で行われる", "が含まれ",
+            "作られる", "分解", "合成", "反応", "プロセス",
+            # 教育的表現
+            "重要", "大切", "役割", "機能", "仕組み", "構造", "ポイント",
+            # 一般的な概念
+            "こと", "もの", "違い", "特徴", "傾向", "理由", "原因", "結果",
+            "社会", "世界", "人間", "心理", "思考", "行動", "習慣",
+            # 文末表現（説明口調）
+            "んだ", "のだ", "のです", "ますね", "でしょう",
+            # 宇宙関連
+            "光年", "銀河", "ブラックホール", "暗黒物質", "暗黒エネルギー",
+            "観測可能", "直径", "宇宙", "天体", "恒星",
+            "惑星", "太陽系", "星雲", "重力"
+        ]
+        return any(word in dialogue for word in explanatory_words)
+    
+    def _is_imaginative_dialogue(self, dialogue: str) -> bool:
+        """想像・思考のセリフかを判定"""
+        imaginative_words = [
+            # 推測・想像
+            "だよな", "かな", "だろう", "想像", "もしかして", "きっと",
+            "かもしれない", "みたい", "ような", "っぽい",
+            # 思考・疑問
+            "不思議", "すごい", "面白い", "驚き"
+        ]
+        return any(word in dialogue for word in imaginative_words)
+    
+    def _analyze_dialogue_intent(self, characters: List[Dict]) -> tuple:
+        """
+        セリフの意図を分析
+        Returns: (intent_type, dialogue)
+        """
+        for char in characters:
+            dialogue = char.get("dialogue", "")
+            
+            if not dialogue:
+                continue
+            
+            # 説明的セリフ（キャラクターに関係なく）
+            if self._is_explanatory_dialogue(dialogue):
+                return ("educational", dialogue)
+            
+            # 想像・思考（キャラクターに関係なく）
+            if self._is_imaginative_dialogue(dialogue):
+                return ("imagination", dialogue)
+        
+        return ("simple", "")
+    
+    def _generate_educational_illustration(self, dialogue: str) -> str:
+        """
+        セリフの内容に基づき、動的に教育的イラストを生成
+        ユーザー要望: 名詞を抽出して、その説明を視覚化する
+        """
+        return (
+            f"BACKGROUND: Detailed illustration visually explaining the content of this dialogue: \"{dialogue}\". "
+            "Analyze the text, extract key concrete nouns (e.g. money, cells, machines, historical buildings) and "
+            "visualize them as the clear, dominant background scenery or an infographic diagram. "
+            "If the text explains a mechanism or relationship, visualize that structure. "
+            "Style: Educational textbook illustration, high quality, "
+            "CRITICAL: ALL TEXT AND LABELS MUST BE IN JAPANESE ONLY, NO ENGLISH TEXT, "
+            "characters in front of illustration, "
+            "soft colors, professional presentation style"
+        )
+    
+    def _generate_imagination_illustration(self, dialogue: str) -> str:
+        """
+        想像や思考を表すイラスト
+        """
+        # 宇宙の広さ
+        if "宇宙" in dialogue and ("広い" in dialogue or "大きい" in dialogue):
             return (
-                "detailed classroom interior, "
-                "green blackboard on back wall, "
-                "wooden window frames on side, "
-                "desks partially visible, "
-                "educational setting with depth and perspective"
+                "BACKGROUND: Dreamy imagination illustration filling entire background: "
+                "Vast starry space with multiple galaxies, "
+                "nebulae and cosmic clouds, "
+                "sense of infinite scale, "
+                "soft glowing stars, "
+                "pastel cosmic colors (purple, blue, pink), "
+                "thought bubble aesthetic, "
+                "characters in front of illustration"
             )
-        elif "indoor" in scene_description.lower() or "room" in scene_description.lower():
+        
+        # 未来の想像
+        elif "未来" in dialogue or "これから" in dialogue:
             return (
-                "indoor room with large window, "
-                "window frame and glass visible, "
-                "natural light streaming in, "
-                "wall texture, wooden floor, "
-                "spacious feeling with depth"
+                "BACKGROUND: Futuristic imagination illustration filling entire background: "
+                "Advanced technology and innovation imagery, "
+                "holographic displays, "
+                "futuristic cityscape, "
+                "bright optimistic colors, "
+                "characters in front of illustration"
             )
-        else:
-            # デフォルトはシンプル背景
-            return scene_description
+        
+        return None
+    
+    def _get_simple_classroom_background(self, scene_description: str) -> str:
+        """
+        シンプルな青グラデーション背景
+        雑談や会話のキャッチボールに使用
+        """
+        return (
+            "simple light blue gradient background (color: #B8E6F5 to #E8F7FC), "
+            "minimal abstract geometric patterns, "
+            "soft and clean atmosphere"
+        )
     
     def _get_dynamic_pose(self, emotion: str, dialogue: str) -> str:
         """
@@ -405,17 +501,19 @@ class AgentImageAdapter:
                 natural_instruction = (
                     "Please reflect the characters shown in the reference images above into the generated image exactly as they appear. "
                     "Match all appearance details from the reference images: hair color, facial features, clothing, everything. "
-                    "Only change the pose and expression."
+                    "Only change the pose and expression. "
+                    "DO NOT change hair color. DO NOT change clothing. DO NOT change facial features."
                 )
                 
                 # 構造化された指示
                 structured_instruction = (
-                    "CRITICAL RULES:\n"
-                    "1. Character appearance: EXACTLY as shown in reference images\n"
-                    "2. Hair color: DO NOT change\n"
-                    "3. Clothing: DO NOT change\n"
-                    "4. Face features: DO NOT change\n"
-                    "5. Only change: pose and expression\n\n"
+                    "CRITICAL RULES:\\n"
+                    "1. Character appearance: EXACTLY as shown in reference images\\n"
+                    "2. Hair color: DO NOT change (keep exact same color)\\n"
+                    "3. Clothing: DO NOT change (keep exact same outfit)\\n"
+                    "4. Face features: DO NOT change (keep exact same face)\\n"
+                    "5. Only change: pose and expression\\n"
+                    "6. NEGATIVE PROMPTS: different hair color, different clothing, different face\\n\\n"
                     f"{prompt}"
                 )
                 
@@ -431,11 +529,17 @@ class AgentImageAdapter:
                 
                 print(f"    Generating with {len(ref_image_objects)} reference images (repeated 3x)")
                 
-                # temperatureを下げて一貫性を向上
+                # temperatureをさらに下げて一貫性を向上
                 response = self.image_model.generate_content(
                     contents,
                     generation_config={
-                        "temperature": 0.4,  # 低い = より一貫性が高い
+                        "temperature": 0.2,  # さらに低く（0.4 → 0.2）
+                    },
+                    safety_settings={
+                        "HARM_CATEGORY_DANGEROUS_CONTENT": "BLOCK_NONE",
+                        "HARM_CATEGORY_HATE_SPEECH": "BLOCK_NONE",
+                        "HARM_CATEGORY_HARASSMENT": "BLOCK_NONE",
+                        "HARM_CATEGORY_SEXUALLY_EXPLICIT": "BLOCK_NONE",
                     }
                 )
             else:

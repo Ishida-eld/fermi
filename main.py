@@ -20,25 +20,30 @@ def main():
         return
 
     # 2. Script Generation
-    print(f"\n[Phase 1] Generating Script for: {source_text[:30]}...")
-    try:
-        engine = ScriptEngine()
-        script = engine.generate_script(source_text)
-        
-        if not script:
-            print("Error: Script generation failed.")
-            return
+    if "--skip-gen" in sys.argv and os.path.exists("script.json"):
+        print("\n[Phase 1] Skipping Generation. Loading existing script.json...")
+        with open("script.json", "r", encoding="utf-8") as f:
+            script = json.load(f)
+    else:
+        print(f"\n[Phase 1] Generating Script for: {source_text[:30]}...")
+        try:
+            engine = ScriptEngine()
+            script = engine.generate_script(source_text)
             
-        print("Script generated successfully!")
-        print(f"Title: {script.get('title', 'Untitled')}")
-        
-        # Save script for reference
-        with open("script.json", "w", encoding="utf-8") as f:
-            json.dump(script, f, indent=2, ensure_ascii=False)
-        
-    except Exception as e:
-        print(f"Critical Error in Script Engine: {e}")
-        return
+            if not script:
+                print("Error: Script generation failed.")
+                return
+                
+            print("Script generated successfully!")
+            print(f"Title: {script.get('title', 'Untitled')}")
+            
+            # Save script for reference
+            with open("script.json", "w", encoding="utf-8") as f:
+                json.dump(script, f, indent=2, ensure_ascii=False)
+            
+        except Exception as e:
+            print(f"Critical Error in Script Engine: {e}")
+            return
 
     # 3. Segmentation (Script → Visual Instructions)
     print("\n[Phase 2] Converting Script to Visual Segments...")

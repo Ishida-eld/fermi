@@ -74,11 +74,6 @@ class Segmenter:
         text = script_line.get("line", "")
         speaker = script_line.get("speaker")
         
-        # 0. 図解のみ（純粋イラスト）
-        # キャラなしで説明する場合（概念、メタファー、全体像）
-        if any(keyword in text for keyword in ["例えば", "イメージ", "世界観", "全体像", "想像", "概念", "図で言うと"]):
-             return "PURE_ILLUSTRATION", f"conceptual illustration matching text: '{text}', symbolic, minimalist style"
-
         # 1. データ・グラフ（円グラフ、割合）
         if any(k in text for k in ["%", "割", "パーセント", "倍", "円グラフ"]):
             desc = f"infographic background, educational chart showing data mentioned in text: '{text}', clear readable graphics"
@@ -101,9 +96,9 @@ class Segmenter:
             return "LECTURE_MODE", None
             
         # 4. 引きの画（ロングショット）
-        # 場所の移動、雰囲気、教室全体など
-        if any(keyword in text for keyword in ["教室", "部屋", "全体", "雰囲気", "どこか", "行く", "帰る", "シーン"]):
-             return "LONG_SHOT", "wide angle shot of a modern clean classroom, showing spaciousness"
+        # 場所の移動、雰囲気など
+        if any(keyword in text for keyword in ["部屋", "全体", "雰囲気", "どこか", "行く", "帰る", "シーン"]):
+             return "LONG_SHOT", "wide angle shot showing characters in a simple, clean environment"
 
         # 5. ジェスチャー
         if any(keyword in text for keyword in ["指", "手", "腕", "ジェスチャー"]):
@@ -170,7 +165,8 @@ class Segmenter:
                 background = "custom_infographic" 
             else:
                 background = self._determine_background(layout, bg_hint)
-                scene_desc = self.scene_descriptions.get(background, self.scene_descriptions["simple_blue"])
+                # 空文字列にして、agent_image_adapter.pyで背景を生成させる
+                scene_desc = ""
             
             # キャラクター情報を構築
             characters = self._build_characters(speaker, emotion, line, layout)
@@ -185,36 +181,42 @@ class Segmenter:
         
         return segment
     
-    def _build_characters(self, speaker, emotion, dialogue, layout):
+    def _build_characters(self, speaker, emotion, line, layout):
         """
-        シーンに登場するキャラクター情報を構築
+        キャラクター情報を構築
+        柔軟なシーン構成: 一人喋りやリアクションは1人のみ表示
         """
+        # リアクション判定
+        is_reaction = self._is_reaction(line)
+        
+        # 一人喋り判定（長いセリフ）
+        is_solo_explanation = len(line) > 80
+        
+        # 一人のみ表示する条件
+        if is_reaction or is_solo_explanation:
+            # 話者のみを表示
+            return [{
+                "name": self.char_mapping.get(speaker),
+                "position": "center",
+                "shot_type": "bust",
+                "emotion": self._normalize_emotion(emotion),
+                "dialogue": line
+            }]
+        
+        # デフォルト: 両方のキャラクターを表示
         characters = []
         
-        # レイアウトに応じてキャラクター配置を調整
-        if layout == "SINGLE_CHARACTER_BUST":
-            # 話者のみ、中央配置
+        # レイアウトに応じたキャラクター配置
+        if layout == "SINGLE_CHARACTER_BUST" or layout == "FULL_BODY_GESTURE":
+            # 話者のみを中央に配置
             speaker_char = self.char_mapping.get(speaker)
             if speaker_char:
                 char_info = {
                     "name": speaker_char,
                     "position": "center",
-                    "shot_type": "bust",  # バストショット
+                    "shot_type": "bust" if layout == "SINGLE_CHARACTER_BUST" else "full_body",
                     "emotion": self._normalize_emotion(emotion),
-                    "dialogue": dialogue
-                }
-                characters.append(char_info)
-        
-        elif layout == "FULL_BODY_GESTURE":
-            # 話者のみ、全身
-            speaker_char = self.char_mapping.get(speaker)
-            if speaker_char:
-                char_info = {
-                    "name": speaker_char,
-                    "position": "center",
-                    "shot_type": "full_body",  # 全身ショット
-                    "emotion": self._normalize_emotion(emotion),
-                    "dialogue": dialogue
+                    "dialogue": line
                 }
                 characters.append(char_info)
         
@@ -227,7 +229,7 @@ class Segmenter:
                     "position": "left" if speaker == "Cameron" else "right",
                     "shot_type": "bust",
                     "emotion": self._normalize_emotion(emotion),
-                    "dialogue": dialogue
+                    "dialogue": line
                 }
                 characters.append(char_info)
             
@@ -239,7 +241,8 @@ class Segmenter:
                     "name": other_char,
                     "position": "right" if speaker == "Cameron" else "left",
                     "shot_type": "bust",
-                    "emotion": "normal"
+                    "emotion": "normal",
+                    "dialogue": ""
                 }
                 characters.append(char_info)
         
@@ -252,7 +255,7 @@ class Segmenter:
                     "position": "side",  # 端に小さく
                     "shot_type": "small",
                     "emotion": self._normalize_emotion(emotion),
-                    "dialogue": dialogue
+                    "dialogue": line
                 }
                 characters.append(char_info)
 
@@ -265,7 +268,7 @@ class Segmenter:
                     "position": "center",
                     "shot_type": "bust",
                     "emotion": "confident" if emotion == "normal" else self._normalize_emotion(emotion),
-                    "dialogue": dialogue
+                    "dialogue": line
                 }
                 characters.append(char_info)
         
@@ -293,12 +296,23 @@ class Segmenter:
                     "emotion": "normal"
                 }
                 characters.append(char_info)
-
         elif layout == "PURE_ILLUSTRATION":
             # キャラなし
             pass
 
         return characters
+    
+    def _is_reaction(self, dialogue: str) -> bool:
+        """
+        リアクション・感想のセリフかを判定
+        """
+        reaction_words = [
+            "えっ", "ええっ", "すごい", "信じられない",
+            "驚き", "本当", "マジで", "やばい",
+            "！？", "！！", "わあ", "おお",
+            "へえ", "なるほど", "そうなんだ", "知らなかった"
+        ]
+        return any(word in dialogue for word in reaction_words)
     
     def _normalize_emotion(self, emotion):
         """

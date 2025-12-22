@@ -63,7 +63,21 @@ def build_video(segments, output_filename="output_full.mp4"):
         
         # 3. Create MoviePy Clips
         audio_clip = AudioFileClip(audio_filename)
-        video_clip = ImageClip(img_path).with_duration(audio_clip.duration + 0.5)
+        duration = audio_clip.duration + 0.5
+        
+        # Base video clip (Image)
+        base_clip = ImageClip(img_path).with_duration(duration)
+        
+        # Subtitle Clip (Text Overlay)
+        # Display(ナレーション/タイトル)の場合は字幕を出さない（重複するため）
+        if speaker != "Display":
+            subtitle_img_path = _create_subtitle_image(i, text)
+            subtitle_clip = ImageClip(subtitle_img_path).with_duration(duration)
+            # Composite
+            video_clip = CompositeVideoClip([base_clip, subtitle_clip])
+        else:
+             video_clip = base_clip
+        
         video_clip = video_clip.with_audio(audio_clip)
         
         clips.append(video_clip)
@@ -116,6 +130,48 @@ def _create_text_overlay(index, text):
     draw.text((x, y), text, fill='white', font=font)
     img.save(img_filename)
     
+    return img_filename
+
+    
+    return img_filename
+
+def _create_subtitle_image(index, text):
+    """字幕用の透過画像を作成（下部中央）"""
+    from PIL import Image, ImageDraw, ImageFont
+    
+    img_filename = os.path.join(TEMP_DIR, f"subtitle_{index}.png")
+    # FullHD size, transparent
+    img = Image.new('RGBA', (1920, 1080), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    
+    try:
+        # Mac standard font
+        font = ImageFont.truetype("/System/Library/Fonts/Hiragino Sans GB.ttc", 50)
+    except:
+        font = ImageFont.load_default()
+    
+    # Text styling
+    text_color = "white"
+    stroke_color = "black"
+    stroke_width = 3
+    
+    # Calculate position (Bottom center)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_width = bbox[2] - bbox[0]
+    text_height = bbox[3] - bbox[1]
+    
+    x = (1920 - text_width) // 2
+    y = 1080 - 120 - text_height  # 120px from bottom
+    
+    # Draw stroke
+    x_offset, y_offset = x, y
+    for off_x in range(-stroke_width, stroke_width + 1):
+        for off_y in range(-stroke_width, stroke_width + 1):
+            draw.text((x_offset + off_x, y_offset + off_y), text, fill=stroke_color, font=font)
+            
+    draw.text((x, y), text, fill=text_color, font=font)
+    
+    img.save(img_filename)
     return img_filename
 
 def build_video_from_segments(segments_path="segments.json", output_filename="output.mp4"):
