@@ -1,142 +1,275 @@
 import json
 import os
 import google.generativeai as genai
+import time
 
 class ScriptEngine:
     def __init__(self):
         # Gemini API設定
         api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise ValueError("GEMINI_API_KEY environment variable not set")
-        genai.configure(api_key=api_key)
-        self.model = genai.GenerativeModel('gemini-2.0-flash-exp')
+        self.gemini_enabled = bool(api_key)
+        if self.gemini_enabled:
+            genai.configure(api_key=api_key)
+            # Revert to valid model, use flash-exp for speed/cost or pro for quality if available.
+            self.model = genai.GenerativeModel('gemini-2.0-flash-exp')
+        else:
+            # Do NOT raise here: allow the service to run in degraded/offline mode
+            # and fall back to placeholder/local generation where possible.
+            print("[ScriptEngine] Warning: GEMINI_API_KEY not set. Running in offline/placeholder mode.")
+            self.model = None
 
-    def generate_script(self, source_text):
+    def generate_script(self, source_text, target_chars=3500):
         """
-        Gemini APIを使用して教育動画用の台本を生成
-        
-        Args:
-            source_text: トピックまたはURL
-            
-        Returns:
-            dict: 台本データ（title, segments）
+        Iteratively generate script to ensure length.
+        target_chars: Total target characters for the script.
         """
-        print(f"Generating script for topic: '{source_text[:50]}...'")
+        print(f"Generating script for topic: '{source_text[:50]}...' (Target: {target_chars} chars)")
         
-        prompt = f"""
-あなたは教育系YouTube動画の台本作成AIです。以下のトピックについて、CameronとTakeruの2人のキャラクターによる会話形式の台本を作成してください。
-
-【トピック】
-{source_text}
-
-【台本の要件】
-【重要】以下の要件を必ず守ってください：
-
-1. 文字数: 3000文字程度（2800〜3500文字）
-   - 短すぎる台本は不合格です
-   - 各セリフは長めの解説を含めてください
-   
-2. セグメント数: 25〜35個
-   - 冒頭の章タイトル: 1個
-   - 本編の会話: 23〜33個
-   - 結論タイトル: 1個
-   
-3. 形式: CameronとTakeruの対話形式
-   
-4. 構成: 【黄金の対話パターン】
-   - 導入(Hook): Takeruがトピックに対する「素朴な疑問」や「ネガティブな反応」を示す。
-   - 共感(Empathy): Cameronがそれを否定せず、「気持ちはわかる」「普通はそう思うよね」と一度**全肯定**する（心理的安全性の確保）。
-   - 転換(Re-framing): Cameronが「しかし、実は〜という視点がある」「もし〜だとしたら？」と、新しい視座や意外な事実を提示して興味を惹く。
-   - 解決(Solution): 納得したTakeruと共に、具体的な結論へ向かう。
-
-5. 必須テクニック（トピック不問）
-   - ★抽象的な表現の禁止: 「すごい」「やばい」ではなく、そのトピック特有の具体的な単語（固有名詞、数値、専門用語）を使うこと。
-   - ★共感の徹底: いかなるトピック（歴史、科学、ニュース等）であっても、Cameronは必ずTakeruの感情（驚き、退屈、疑い）に寄り添ってから解説を始めること。
-
-【キャラクター設定：役割の固定】
-- Cameron（ガイド役）：
-   - 性格: 知的で落ち着いた女性だが、完璧ではない。「私も昔は勘違いしていた」等の自己開示を交え、上から目線を回避する。
-   - 役割: Takeruを否定せず、隣に並んで同じ方向を見ながら、新しい景色（知識）を指差すように導く。
-- Takeru（プロキシ役）：
-   - 性格: 元気で素直な男性。トピックに対して視聴者が抱くであろう「率直な反応（へぇ〜！、難しそう、本当？）」を代弁する。
-   - 役割: ただの聞き役ではなく、適度な疑いや反論を挟むことで、解説の深掘りを誘発する。
-- Display: ナレーション。章タイトルや結論のみ。
-
-【出力形式】
-必ずJSON形式で出力してください。以下の形式に従ってください:
-
-{{
-  "title": "トピックを表す短いタイトル（英語、スペースなし、例: Sleep_Deprivation）",
-  "segments": [
-    {{
-      "speaker": "Display",
-      "line": "【第1章】〇〇〇",
-      "emotion": "none",
-      "background": "black"
-    }},
-    {{
-      "speaker": "Cameron",
-      "line": "セリフ内容",
-      "emotion": "question/normal/confident",
-      "background": "simple_blue"
-    }},
-    {{
-      "speaker": "Takeru",
-      "line": "セリフ内容",
-      "emotion": "thinking/surprised/normal",
-      "background": "simple_blue"
-    }},
-    ...
-    {{
-      "speaker": "Display",
-      "line": "【結論】〇〇〇",
-      "emotion": "none",
-      "background": "black"
-    }}
-  ]
-}}
-
-【重要】
-- 必ずJSON形式のみを出力してください（説明文は不要）
-- 会話は自然で教育的な内容にしてください
-- データや統計を含めると効果的です
-- 合計文字数が3000文字程度になるようにしてください
-"""
+        # Load Character Config
+        chars_config = {
+            "cameron": {
+                "name": "Cameron",
+                "role": "毒舌だが愛のある教師役。知識豊富で論理的。",
+                "tone": "「〜なのよ」「〜だわ」「〜かしら」「聞きなさいアンタ」など、強気な女性口調。",
+                "personality": "Takeruの甘えや怠慢をビシッと指摘するが、最後は具体的な解決策で救う。姉御肌。",
+                "first_person": "私"
+            },
+            "takeru": {
+                "name": "Takeru",
+                "role": "視聴者代表。少し怠け者で、楽をしたい一般人。",
+                "tone": "「〜っすね」「マジすか」「えー、めんどくさいなあ」「〜なんすか？」など、若者言葉やフランクな敬語。",
+                "personality": "素朴な疑問を持つ。難しい話は苦手。常識にとらわれている。",
+                "first_person": "俺、僕"
+            }
+        }
         
         try:
-            response = self.model.generate_content(prompt)
-            response_text = response.text.strip()
+             if os.path.exists("config.json"):
+                with open("config.json", "r", encoding="utf-8") as f:
+                    config = json.load(f)
+                    for char in config.get("characters", []):
+                        internal_id = char.get("internal_id")
+                        if internal_id in chars_config:
+                            # Update only if fields exist and are not empty
+                            if char.get("name"): chars_config[internal_id]["name"] = char.get("name")
+                            if char.get("role"): chars_config[internal_id]["role"] = char.get("role")
+                            if char.get("tone"): chars_config[internal_id]["tone"] = char.get("tone")
+                            if char.get("personality"): chars_config[internal_id]["personality"] = char.get("personality")
+                            if char.get("first_person"): chars_config[internal_id]["first_person"] = char.get("first_person")
+        except Exception as e:
+            print(f"Failed to load custom character config: {e}")
+
+        cameron = chars_config["cameron"]
+        takeru = chars_config["takeru"]
+        
+        cameron_name = cameron["name"]
+        takeru_name = takeru["name"]
             
-            # JSONブロックを抽出（```json ... ``` の場合に対応）
-            if "```json" in response_text:
-                response_text = response_text.split("```json")[1].split("```")[0].strip()
-            elif "```" in response_text:
-                response_text = response_text.split("```")[1].split("```")[0].strip()
+        print(f"Using characters: {cameron_name}, {takeru_name}")
+        
+        try:
+            # Determine logic based on length
+            if target_chars <= 1000:
+                print("Target is Short/Test. Generating 1 Chapter.")
+                num_chapters_req = 1
+            elif target_chars <= 2500:
+                num_chapters_req = 2
+            else:
+                num_chapters_req = 3
+
+            # 1. Generate Outline
+            print("Step 1: Generating Outline...")
+            outline = self._generate_outline(source_text, num_chapters_req)
+            title = outline.get("title", "Untitled")
+            chapters = outline.get("chapters", [])
+            print(f"Title: {title}")
+            print(f"Chapters: {len(chapters)}")
             
-            script = json.loads(response_text)
+            # Calculate target per chapter
+            num_chapters = len(chapters) if len(chapters) > 0 else num_chapters_req
+            # Remove minimum floor of 500, use dynamic math
+            chars_per_chapter = target_chars // num_chapters
             
-            # バリデーション
-            if "title" not in script or "segments" not in script:
-                raise ValueError("Invalid script format: missing 'title' or 'segments'")
+            # 2. Generate Segments for each Chapter
+            all_segments = []
             
-            if len(script["segments"]) < 3:
-                raise ValueError("Script too short: needs at least 3 segments")
+            for i, chapter in enumerate(chapters):
+                print(f"Step 2.{i+1}: Generating content for '{chapter}' (Target: {chars_per_chapter} chars)...")
+                chapter_segments = self._generate_chapter_content(title, chapter, i, len(chapters), chars_per_chapter, target_chars, cameron, takeru)
+                all_segments.extend(chapter_segments)
+                time.sleep(1) # Avoid rate limits
             
-            print(f"✓ Script generated successfully: {len(script['segments'])} segments")
-            return script
+            return {
+                "title": title,
+                "segments": all_segments
+            }
             
-        except json.JSONDecodeError as e:
-            print(f"Error: Failed to parse JSON response from Gemini API")
-            print(f"Response text: {response_text[:200]}...")
-            raise
         except Exception as e:
             print(f"Error generating script: {e}")
             raise
 
+    def _generate_outline(self, topic, num_chapters=3):
+        # If Gemini is not available, provide a deterministic simple outline fallback
+        if not getattr(self, "gemini_enabled", False):
+            title = topic.replace(" ", "_")[:40]
+            chapters = [f"導入 - {topic}"]
+            if num_chapters > 1:
+                chapters.append(f"解決 - {topic}")
+            if num_chapters > 2:
+                chapters.append(f"行動プラン - {topic}")
+            return {"title": title, "chapters": chapters}
+
+        # (Original prompt generation when Gemini is available)
+        prompt = f"""
+You are an expert video structure architect for a popular educational channel (1M+ subs).
+Create a structured outline for a video about: {topic}.
+
+Target Audience: People who want to improve their lives but are lazy or stuck.
+Goal: To provide shocking insights and actionable solutions.
+
+Requirements:
+1. Title: Catchy, short, English filename friendly (e.g. Stop_Procrastinating_Now).
+2. Chapters: Exactly {num_chapters} chapter(s) IN JAPANESE.
+   - Chapter 1: [Hook & Problem] Analyze the viewer's pain point and deny common beliefs.
+   {'- Chapter 2: [Solution & Logic] Explain the mechanism/solution.' if num_chapters > 1 else ''}
+   {'- Chapter 3: [Action Plan] The most important part. What to do starting/tomorrow.' if num_chapters > 2 else ''}
+
+Output JSON ONLY:
+{{
+  "title": "String",
+  "chapters": ["Chapter 1 Title"{', "Chapter 2 Title"' if num_chapters > 1 else ''}{', "Chapter 3 Title"' if num_chapters > 2 else ''}]
+}}
+"""
+        response = self.model.generate_content(prompt)
+        return self._parse_json_response(response.text)
+
+    def _generate_chapter_content(self, title, chapter_title, chapter_index, total_chapters, target_chars, total_target_chars, cameron_data, takeru_data):
+        """
+        チャプターごとの詳細な台本を生成（キャラクター性強化版）
+        """
+        
+        cameron_name = cameron_data["name"]
+        takeru_name = takeru_data["name"]
+        
+        # フェルミ流キャラクター定義
+        personas = f"""
+【キャラクター設定】
+1. {cameron_name}
+   - 役割: {cameron_data["role"]}
+   - 口調: {cameron_data["tone"]}
+   - 性格: {cameron_data["personality"]}
+   - 一人称: {cameron_data["first_person"]}
+
+2. {takeru_name}
+   - 役割: {takeru_data["role"]}
+   - 口調: {takeru_data["tone"]}
+   - 性格: {takeru_data["personality"]}
+   - 一人称: {takeru_data["first_person"]}
+
+3. Display
+   - 役割: 画面上のスライドタイトルや要約を表示する。
+"""
+
+        # フェルミ流構成ルール
+        structure_rules = f"""
+【構成ルール: フェルミ流メソッド】
+この動画は「面白い漫画動画」です。以下の流れを意識してください：
+1. Shocking Hook (導入): 「常識の否定」や「衝撃の事実」から入る。
+2. Empathy (共感): {takeru_name}の「あるある」な悩みや、視聴者が抱える痛みを代弁する。
+3. Solution (解決): {cameron_name}が「具体的なアクション」や「新しい視点」を提示する。抽象論は禁止。
+4. Metaphor (比喩): 難しい概念は「身近な例え話」で説明する。（例：投資→農作物を育てること）
+
+【禁止事項】
+- 教科書のような退屈な説明口調。
+- 「〜です、〜ます」の単調な繰り返し。
+- 専門用語の多用（中学生でもわかるように噛み砕く）。
+- セリフの中で相手の名前（「{cameron_name}」「{takeru_name}」等）を呼ぶことは**絶対に禁止**。
+- 「あなた」「君」「先生」「お前」などの二人称を使うか、名前を呼ばずに会話を成立させること（キャラ変えに対応するため）。
+"""
+
+
+
+        prompt = f"""
+You are an expert scriptwriter for a popular edutainment channel.
+Title: {title}
+Chapter: {chapter_title} ({chapter_index + 1}/{total_chapters})
+Target Length: {target_chars} chars (approx)
+
+{personas}
+
+{structure_rules}
+
+【IMPORTANT CONSTRAINTS】
+1. **NO REPETITION**: Do not repeat the same introductions or definitions. This is Part {chapter_index + 1} of the video. Assume the viewer knows the context.
+2. **PROGRESSION**: Move the topic forward immediately.
+3. **LENGTH**: Aim for approximately {target_chars} characters for this chapter.
+4. **FORMAT**:
+   - Use "background_theme" to specify the visual setting (e.g. "Office", "Cafe", "Park", "Cyber", "Living").
+   - Segments must be a list of {{ "speaker": "...", "line": "..." }}.
+
+Output JSON ONLY:
+{{
+  "background_theme": "Cyber",
+  "segments": [
+    {{ "speaker": "{cameron_name}", "line": "..." }},
+    {{ "speaker": "{takeru_name}", "line": "..." }}
+  ]
+}}
+"""
+
+        try:
+            # Fallback when Gemini not available
+            if not getattr(self, "gemini_enabled", False) or not self.model:
+                # Create a simple two-line segment: cameron explains, takeru reacts
+                cam_line = f"{cameron_name}: {chapter_title} の解説を短く示す。"
+                tak_line = f"{takeru_name}: えー、なるほどね。具体的には？"
+                return [
+                    {"speaker": cameron_name, "line": cam_line, "background_theme": "Cyber"},
+                    {"speaker": takeru_name, "line": tak_line, "background_theme": "Cyber"}
+                ]
+
+            response = self.model.generate_content(prompt)
+            segments_data = self._parse_json_response(response.text)
+            
+            chapter_segments = []
+            bg_theme = None
+            
+            # Extract segments and theme
+            if isinstance(segments_data, dict):
+                bg_theme = segments_data.get("background_theme")
+                chapter_segments = segments_data.get("segments", [])
+            elif isinstance(segments_data, list):
+                chapter_segments = segments_data
+            
+            # Validation
+            if not isinstance(chapter_segments, list):
+                print("Warning: Chapter response was not a list, wrapping.")
+                chapter_segments = []
+                
+            # Inject background theme into each segment
+            if bg_theme:
+                for seg in chapter_segments:
+                    seg["background_theme"] = bg_theme
+                
+            return chapter_segments
+        except Exception as e:
+            print(f"Error generating chapter content: {e}")
+            return []
+
+    def _parse_json_response(self, text):
+        try:
+            cleaned = text.strip()
+            if "```json" in cleaned:
+                cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+            elif "```" in cleaned:
+                cleaned = cleaned.split("```")[1].split("```")[0].strip()
+            return json.loads(cleaned)
+        except Exception as e:
+            print(f"JSON Parse Error: {e}")
+            print(f"Text: {text[:100]}...")
+            return {}
+
 if __name__ == "__main__":
-    # Test execution
     engine = ScriptEngine()
-    test_topic = "Habit Stats"
-    print("Generating test script...")
-    script = engine.generate_script(test_topic)
+    script = engine.generate_script("Quantum Computers")
     print(json.dumps(script, indent=2, ensure_ascii=False))

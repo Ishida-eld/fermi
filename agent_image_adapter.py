@@ -12,19 +12,28 @@ class AgentImageAdapter:
     Gemini APIを使用して実際の画像を生成。
     """
     
-    def __init__(self):
-        self.output_dir = Path("generated_images")
-        self.output_dir.mkdir(exist_ok=True)
-        self.request_file = Path("image_generation_requests.json")
+    def __init__(self, output_dir=None):
+        if output_dir:
+            self.output_dir = Path(output_dir)
+        else:
+            self.output_dir = Path("generated_images")
+        self.output_dir.mkdir(exist_ok=True, parents=True)
+        self.request_file = self.output_dir / "image_generation_requests.json"
         
         # Gemini API設定
         api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise ValueError("GEMINI_API_KEY environment variable not set")
-        genai.configure(api_key=api_key)
-        
-        # 画像生成モデル
-        self.image_model = genai.GenerativeModel('gemini-3-pro-image-preview')
+        self.gemini_enabled = bool(api_key)
+        if self.gemini_enabled:
+            genai.configure(api_key=api_key)
+            # 画像生成モデル
+            self.image_model = genai.GenerativeModel('gemini-3-pro-image-preview')
+            # 画像解析モデル (Vision)
+            self.vision_model = genai.GenerativeModel('gemini-2.0-flash')
+        else:
+            # Do not raise here; allow offline/placeholder mode.
+            print("[AgentImageAdapter] Warning: GEMINI_API_KEY not set. Running in offline/placeholder mode.")
+            self.image_model = None
+            self.vision_model = None
         
         # キャラクター参照画像のパス
         self.char_refs = {
@@ -32,11 +41,26 @@ class AgentImageAdapter:
             "takeru": Path("assets/chars/takeru/default.png")
         }
         
-        # 背景アセットのパス
-        self.bg_refs = {
-            "blackboard": Path("assets/bg/blackboard.png")
-        }
-        
+        # Load Config Override (Characters & Backgrounds)
+        try:
+            if os.path.exists("config.json"):
+                with open("config.json", "r", encoding="utf-8") as f:
+                    config = json.load(f)
+                    # Load Characters
+                    for char in config.get("characters", []):
+                        name = char.get("internal_id")
+                        img_path = char.get("image_path")
+                        if name and img_path:
+                            self.char_refs[name] = Path(img_path)
+                            print(f"[AgentImageAdapter] Loaded custom image for {name}: {img_path}")
+                            
+                            
+        except Exception as e:
+            print(f"Warning: Failed to load image config: {e}")
+            
+        # 背景アセットのパス (Clean up: No structured background list needed anymore)
+        self.bg_refs = {}
+
         # スタイルガイド（参考動画スタイル）
         self.style_guide = (
             "chibi anime style, simplified character design, 2.5 head-to-body ratio, "
@@ -44,6 +68,46 @@ class AgentImageAdapter:
             "clean lines, soft pastel colors, educational manga aesthetic, "
             "flat 2D illustration, cute and approachable style"
         )
+    
+    def _create_text_reference_image(self, text: str) -> Image.Image:
+        """
+        台本テキストを大きく明瞭に描画した参照画像を生成
+        AIがこの「お手本」を見ながらテキストを正確に描画する
+        
+        Args:
+            text: 描画するテキスト
+            
+        Returns:
+            PIL Image object
+        """
+        # 画像サイズ（横長）
+        img = Image.new('RGB', (1400, 300), color='white')
+        draw = ImageDraw.Draw(img)
+        
+        # 日本語フォント（システムフォント使用）
+        try:
+            # macOSのヒラギノ角ゴシック
+            font = ImageFont.truetype("/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc", 70)
+        except:
+            try:
+                # フォールバック: Noto Sans CJK
+                font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 70)
+            except:
+                # 最終フォールバック
+                font = ImageFont.load_default()
+        
+        # テキストを中央に配置
+        bbox = draw.textbbox((0, 0), text, font=font)
+        text_width = bbox[2] - bbox[0]
+        text_height = bbox[3] - bbox[1]
+        
+        x = (1400 - text_width) // 2
+        y = (300 - text_height) // 2
+        
+        # 黒文字で描画
+        draw.text((x, y), text, fill='black', font=font)
+        
+        return img
     
     def generate_scene_with_characters(
         self,
@@ -71,10 +135,10 @@ class AgentImageAdapter:
         
         output_path = self.output_dir / output_filename
         
-        # 既に存在する場合はスキップ
-        if output_path.exists():
-            print(f"[AgentImageAdapter] File exists, using existing: {output_path}")
-            return str(output_path)
+        # 既に存在する場合はスキップ（キャッシュを無効化してコメントアウト）
+        # if output_path.exists():
+        #     print(f"[AgentImageAdapter] File exists, using existing: {output_path}")
+        #     return str(output_path)
             
         # プロンプト構築
         prompt = self._build_prompt(scene_description, characters, style_override)
@@ -92,12 +156,16 @@ class AgentImageAdapter:
         
         try:
             # Gemini APIで画像生成
-            generated_image = self._generate_with_gemini(prompt, reference_images)
+            generated_image = self._generate_with_gemini(prompt, reference_images, characters)
             
             if generated_image:
                 # 画像を保存
                 generated_image.save(output_path)
                 print(f"  ✓ Image generated successfully: {output_path}")
+
+                # ★ スマート配置解析の実行
+                self._analyze_image_layout(output_path)
+                
                 return str(output_path)
             else:
                 print(f"  ⚠ Image generation failed, creating placeholder")
@@ -110,6 +178,158 @@ class AgentImageAdapter:
             self._generate_placeholder(prompt, output_path, characters)
             return str(output_path)
     
+    def _analyze_image_layout(self, image_path: Path):
+        """
+        生成された画像を解析し、吹き出し配置用のレイアウト情報を生成・保存する
+        """
+        try:
+            print(f"    [AgentImageAdapter] Analyzing image layout for {image_path.name}...")
+            img = Image.open(image_path)
+            
+            prompt = """
+            Analyze this image for manga comic layout.
+            Identify the character's face location and safe areas for speech bubble placement.
+            Prevent text from overlapping the character's face.
+            
+            Return the result strict JSON format with NO markdown formatting:
+            {
+              "face_box": [x, y, width, height],
+              "bubble_center": [x, y],
+              "position": "left" or "right" or "center" (character's position)
+            }
+            """
+            
+            response = self.vision_model.generate_content([prompt, img])
+            text = response.text
+            # Remove Markdown code blocks if present
+            if "```json" in text:
+                text = text.replace("```json", "").replace("```", "")
+            
+            data = json.loads(text)
+            
+            # Save sidecar JSON
+            sidecar_path = image_path.with_suffix('.layout.json')
+            with open(sidecar_path, "w") as f:
+                json.dump(data, f, indent=2)
+            
+            print(f"    ✓ Layout analysis saved: {sidecar_path.name}")
+            
+        except Exception as e:
+            print(f"    ⚠️ Warning: Layout analysis failed, will use fallback logic. Error: {e}")
+
+    def _split_dialogue_smartly(self, text: str, max_chars=20) -> List[str]:
+        """
+        セリフを自然な位置で分割する (Advanced Japanese Semantic Splitting)
+        文節（助詞、句読点）を考慮して読みやすい改行を行う
+        """
+        import re
+        
+        # 短いセリフは分割しない
+        if len(text) <= max_chars:
+            return [text]
+
+        chunks = []
+        current_chunk = ""
+        
+        # 改行を入れるべき助詞・記号のパターン
+        # 1. 強い区切り: 句読点、感嘆符
+        # 2. 中程度の区切り: 接続助詞（〜が、〜けど、〜ので）、並立助詞（〜とか、〜や）
+        # 3. 弱い区切り: 格助詞（〜は、〜を、〜に） ※ただしこれらは直後で切ると不自然な場合もあるので、ある程度の長さが必要
+        
+        # 処理単位: 1文字ずつではなく、文節単位で切り出したいが、簡易的にRegexで候補を探す
+        
+        # まず文全体を「強い区切り」で分割検討
+        # split by 。！？
+        sentences = re.split(r'([。！？!?])', text)
+        # re.split capture group keeps delimiter. Merge them back.
+        merged_sentences = []
+        temp = ""
+        for s in sentences:
+            if s in ["。", "！", "？", "!", "?"]:
+                temp += s
+                merged_sentences.append(temp)
+                temp = ""
+            else:
+                if temp: merged_sentences.append(temp)
+                temp = s
+        if temp: merged_sentences.append(temp)
+
+        for sentence in merged_sentences:
+            if not sentence: continue
+            
+            # まだ長いなら、読点「、」で分割
+            if len(sentence) > max_chars:
+                sub_parts = re.split(r'([、])', sentence)
+                # Merge back
+                merged_commas = []
+                temp_c = ""
+                for s in sub_parts:
+                    if s == "、":
+                        temp_c += s
+                        merged_commas.append(temp_c)
+                        temp_c = ""
+                    else:
+                        if temp_c: merged_commas.append(temp_c)
+                        temp_c = s
+                if temp_c: merged_commas.append(temp_c)
+                
+                for part in merged_commas:
+                    if len(part) > max_chars:
+                        # まだ長いなら、助詞レベルで強制分割トライ
+                        # ある程度の塊（6文字以上）の後の助詞で改行
+                        # Lookbehind is hard in simple regex, so we scan.
+                        # Try to split after particles: は, が, を, に, で, と, も, から, より, へ
+                        # but only if current line is getting long.
+                        
+                        # 単純な戦略: 
+                        # 10文字目以降にある最初の「助詞」の後ろで切る。
+                        # もしなければ、max_charsで強制切断。
+                        
+                        current_part = part
+                        while len(current_part) > max_chars:
+                            # Search for particle split point between 5 and max_chars
+                            search_zone = current_part[5:max_chars]
+                            # Priority particles
+                            match = re.search(r'(は|が|を|に|で|と|も|から|けど|ので|ね|よ)(?!([あ-ん]))', search_zone)
+                            
+                            cut_index = -1
+                            if match:
+                                # Found a particle to split after
+                                # match.end() is relative to search_zone start (5)
+                                cut_index = 5 + match.end()
+                            else:
+                                # No good particle, try any Hiragana->Kanji/Katakana boundary? Too complex.
+                                # Just split at max_chars
+                                cut_index = max_chars
+                                
+                            chunks.append(current_part[:cut_index])
+                            current_part = current_part[cut_index:]
+                            
+                        if current_part:
+                            chunks.append(current_part)
+                    else:
+                        chunks.append(part)
+            else:
+                chunks.append(sentence)
+
+        # Post-processing: Merge very short chunks to previous if possible
+        final_chunks = []
+        current_build = ""
+        
+        for c in chunks:
+            if not current_build:
+                current_build = c
+            else:
+                if len(current_build) + len(c) <= max_chars:
+                    current_build += c
+                else:
+                    final_chunks.append(current_build)
+                    current_build = c
+        if current_build:
+            final_chunks.append(current_build)
+            
+        return final_chunks
+
     def _build_prompt(
         self,
         scene_description: str,
@@ -162,7 +382,11 @@ class AgentImageAdapter:
             
             char_parts = []
             for i, char in enumerate(characters):
-                side = "left" if i == 0 else "right"
+                # リストのインデックスではなく、position属性を信頼する
+                # デフォルト値は安全策としてインデックスベースにするが、基本は属性値を使用
+                default_side = "left" if i == 0 else "right"
+                side = char.get("position", default_side)
+                
                 pose = self._get_dynamic_pose(char.get("emotion", "normal"), char.get("dialogue", ""))
                 
                 char_desc = (
@@ -171,31 +395,87 @@ class AgentImageAdapter:
                     f"{pose}, "
                     f"{char.get('emotion', 'normal')} expression"
                 )
-                # 発言しているキャラクターのみにセリフを付ける
                 if char == speaking_char and char.get("dialogue"):
                     dialogue_text = char['dialogue']
                     char_desc += (
-                        f", CRITICAL: {char['name']} is speaking with a speech bubble, "
-                        f"comic speech bubble containing EXACT text: '{dialogue_text}'"
+                        f", saying: \"{dialogue_text}\", "
+                        f"CRITICAL: {char['name']} is speaking, "
+                        f"open mouth slightly, expressive face"
                     )
                 char_parts.append(char_desc)
             
             char_section = ", ".join(char_parts) + ", facing each other, dynamic conversation composition"
         
-        # 5. 吹き出し配置
-        # "distributed across frame width"は削除（無理に画面を埋めて重複するのを防ぐため）
-        bubble_section = "manga speech bubbles with Japanese text, natural placement near speaking character"
+        # 5. 吹き出し配置 (AI Native)
+        # Python合成ではなく、画像生成モデルに直接描画させる
+        bubble_section = ""
         
+        # 発言しているキャラクターがいれば、そのセリフを吹き出しとして指定
+        # speaking_char変数が上のスコープで定義されているか確認が必要だが、
+        # ここではcharactersリストを再走査して最も重要なセリフを特定する
+        
+        speaking_char = None
+        for char in characters:
+            if char.get("dialogue"):
+                speaking_char = char
+                break
+        
+        if speaking_char:
+            dialogue_text = speaking_char['dialogue']
+            
+            # Python側でセリフを物理的に分割（ハルシネーション・ループ防止）
+            # 長いセリフをAIに任せずに、ここで明確なチャンクに分ける
+            chunks = self._split_dialogue_smartly(dialogue_text)
+            
+            bubble_instructions = []
+            for i, chunk in enumerate(chunks):
+                bubble_instructions.append(f"    Bubble {i+1}: Write EXACTLY \"{chunk}\"")
+            
+            bubble_count = len(chunks)
+            bubble_instruction_text = "\n".join(bubble_instructions)
+            
+            # Get non-speaking character names for negative instruction
+            non_speaking_chars = [char['name'] for char in characters if char != speaking_char]
+            non_speaking_names = ", ".join(non_speaking_chars) if non_speaking_chars else ""
+            
+            # 吹き出し生成プロンプト
+            bubble_section = (
+                f"Speech bubbles coming from {speaking_char['name']}'s mouth ONLY. "
+            )
+            
+            # Add negative instruction if there are other characters
+            if non_speaking_names:
+                bubble_section += (
+                    f"CRITICAL: {non_speaking_names} is NOT speaking and must NOT have any speech bubbles. "
+                )
+            
+            bubble_section += (
+                f"Generate EXACTLY {bubble_count} separate speech bubble(s) connected to {speaking_char['name']} only. "
+                f"Content for each bubble:\n{bubble_instruction_text}\n"
+                f"CRITICAL RULES:\n"
+                f"1. Write EXACTLY the text assigned to each bubble above.\n"
+                f"2. Do NOT repeat text. Do NOT loop text (e.g. 'tatata').\n"
+                f"3. Do NOT merge text. Keep them in separate bubbles.\n"
+                f"4. The speech bubbles must be connected ONLY to {speaking_char['name']}.\n"
+                f"5. NO extra bubbles in the background. NO empty bubbles."
+            )
+        else:
+            bubble_section = "no speech bubbles, no text in speech bubbles"
+            
         # 6. プロンプト組み立て
-        # テキスト分裂・重複防止の指示を追加
-        split_instruction = (
-            "If utilizing multiple bubbles, split the dialogue text naturally into chunks across them. "
-            "DO NOT repeat the exact same full text in multiple bubbles relative to the same character. "
-            "Ensure the text flow is natural for a manga."
+        # Negatives: 思考の吹き出し、図解内の吹き出し、余計なテキストを禁止
+        negative_hints = (
+            "thinking cloud, internal monologue, ambient text, sound effects, subtitles, "
+            "duplicate text, repeated text, glitchy text, "
+            "empty speech bubbles, multiple speech bubbles, chat bubbles in background, infographics with text bubbles, "
+            "wrong characters, misspelled text, incorrect kanji, garbled text, modified text, paraphrased text"
         )
         
-        # テキスト生成を許可（吹き出しのため）
-        prompt = f"{composition}, {background}, {lighting}, {char_section}, {bubble_section}, {split_instruction}, {style}, comic book style, high quality illustration, text inside bubble must be legible Japanese"
+        prompt = (
+            f"{composition}, {background}, {lighting}, {char_section}, {bubble_section}, "
+            f"{style}, comic book style, high quality illustration, text rendering, masterpiece. "
+            f"Negative constraints: {negative_hints}"
+        )
         
         return prompt
     
@@ -205,32 +485,44 @@ class AgentImageAdapter:
         セリフの意図を分析し、適切な背景を生成
         """
         # scene_descriptionが空文字列の場合、セリフから背景を生成
-        if not scene_description or scene_description == "":
-            # キャラクターがいない場合はシンプルな背景
+        # scene_descriptionが指定されている場合でも、シンプル/デフォルト系なら
+        # 内容からのイラスト生成を試みる（上書き許可）
+        is_simple_bg = False
+        if scene_description:
+            lower_desc = scene_description.lower()
+            if any(k in lower_desc for k in ["simple", "gradient", "minimal", "clean", "color:", "black background"]):
+                is_simple_bg = True
+        
+        # 指定なし、またはシンプル背景の場合は動的生成を試行
+        if not scene_description or scene_description == "" or is_simple_bg:
+            # キャラクターがいない場合はシンプルな背景 (指定があればそれを使う)
             if not characters:
-                return self._get_simple_classroom_background("")
+                return scene_description if scene_description else self._get_simple_classroom_background("")
             
             # 背景イラストが必要かを判定
-            if not self._should_have_background_illustration(characters):
-                return self._get_simple_classroom_background("")
+            if self._should_have_background_illustration(characters):
+                # セリフの意図を分析
+                intent_type, dialogue = self._analyze_dialogue_intent(characters)
+                
+                # 意図に応じて背景を生成
+                if intent_type == "educational":
+                    illustration = self._generate_educational_illustration(dialogue)
+                    if illustration:
+                        print(f"    [AgentImageAdapter] Generated educational illustration override: {illustration[:50]}...")
+                        return illustration
+                elif intent_type == "imagination":
+                    illustration = self._generate_imagination_illustration(dialogue)
+                    if illustration:
+                        print(f"    [AgentImageAdapter] Generated imagination illustration override: {illustration[:50]}...")
+                        return illustration
             
-            # セリフの意図を分析
-            intent_type, dialogue = self._analyze_dialogue_intent(characters)
-            
-            # 意図に応じて背景を生成
-            if intent_type == "educational":
-                illustration = self._generate_educational_illustration(dialogue)
-                if illustration:
-                    return illustration
-            elif intent_type == "imagination":
-                illustration = self._generate_imagination_illustration(dialogue)
-                if illustration:
-                    return illustration
-            
-            # デフォルトはシンプルな背景
+            # 動的生成が不要または失敗した場合
+            # 元の指定があればそれを返す、なければデフォルト
+            if scene_description:
+                return scene_description
             return self._get_simple_classroom_background("")
         
-        # scene_descriptionが指定されている場合はそのまま使用
+        # 具体的で複雑な指定がある場合はそのまま使用
         return scene_description
     
     def _should_have_background_illustration(self, characters: List[Dict]) -> bool:
@@ -323,8 +615,10 @@ class AgentImageAdapter:
             "Analyze the text, extract key concrete nouns (e.g. money, cells, machines, historical buildings) and "
             "visualize them as the clear, dominant background scenery or an infographic diagram. "
             "If the text explains a mechanism or relationship, visualize that structure. "
-            "Style: Educational textbook illustration, high quality, "
-            "CRITICAL: ALL TEXT AND LABELS MUST BE IN JAPANESE ONLY, NO ENGLISH TEXT, "
+            "Style: Educational textbook illustration, high quality. "
+            "CRITICAL: Background labels must be SHORT NOUNS ONLY (e.g. 'Money', 'History'). "
+            "DO NOT write sentences in the background. "
+            "ALL TEXT MUST BE JAPANESE ONLY. NO ENGLISH TEXT. "
             "characters in front of illustration, "
             "soft colors, professional presentation style"
         )
@@ -379,7 +673,7 @@ class AgentImageAdapter:
         
         # セリフの特徴から判定
         if "！" in dialogue or "!!" in dialogue:
-            return "both arms spread wide, excited dynamic pose, energetic gesture"
+            return "hand gesturing emphatically, excited dynamic pose, energetic gesture"
         elif "？" in dialogue or "どう" in dialogue or "なぜ" in dialogue:
             return "hand on chin, thinking pose, questioning gesture"
         elif any(word in dialogue for word in ["だから", "つまり", "例えば", "実は"]):
@@ -451,8 +745,21 @@ class AgentImageAdapter:
         seen = set()
         
         # キャラクター参照（最優先）
+        # キャラクター参照（最優先）
         for char in characters:
             name = char.get("name")
+            
+            # 1. Direct path from character data (Manual Mode support)
+            direct_path = char.get("image_path")
+            if direct_path:
+                p = Path(direct_path)
+                if p.exists() and name not in seen:
+                    references.append(p)
+                    seen.add(name)
+                    print(f"  [AgentImageAdapter] Using direct reference for {name}: {p}")
+                    continue
+            
+            # 2. Internal Name Mapping (Auto Mode support)
             if name and name in self.char_refs and name not in seen:
                 ref_path = self.char_refs[name]
                 if ref_path.exists():
@@ -462,10 +769,14 @@ class AgentImageAdapter:
                     print(f"  ⚠ Warning: Reference image not found for {name}: {ref_path}")
         
         # 背景参照（オプション）
-        if "blackboard" in scene_description.lower() and "blackboard" in self.bg_refs:
-            bg_path = self.bg_refs["blackboard"]
-            if bg_path.exists():
-                references.append(bg_path)
+        # もしグローバル上書き設定の背景画像があれば、それを常に使用する
+        global_bg_path = Path("assets/bg/custom_override.png")
+        if global_bg_path.exists():
+             references.append(global_bg_path)
+             print(f"  [AgentImageAdapter] Using global background override: {global_bg_path}")
+        else:
+             # フォールバック: 特に何もしない（AIのテキスト生成に任せる）
+             pass
         
         # キャラクターがいるのに参照画像がない場合は警告
         if characters and not references:
@@ -474,7 +785,7 @@ class AgentImageAdapter:
         
         return references
     
-    def _generate_with_gemini(self, prompt: str, reference_images: List[Path]) -> Optional[Image.Image]:
+    def _generate_with_gemini(self, prompt: str, reference_images: List[Path], characters: List[Dict] = None) -> Optional[Image.Image]:
         """
         Gemini APIを使用して画像を生成
         参照画像を最優先し、キャラクターの一貫性を確保
@@ -482,11 +793,16 @@ class AgentImageAdapter:
         Args:
             prompt: 画像生成プロンプト
             reference_images: 参照画像のパスリスト
+            characters: キャラクター情報（テキスト参照画像生成用）
             
         Returns:
             生成された画像（PIL Image）、失敗時はNone
         """
         try:
+            # If Gemini not enabled, skip API call and let caller generate placeholder
+            if not getattr(self, "gemini_enabled", False) or not self.image_model:
+                print("    [AgentImageAdapter] Gemini not enabled - skipping remote image generation.")
+                return None
             # 参照画像を読み込み
             ref_image_objects = []
             for ref_path in reference_images:
@@ -499,41 +815,73 @@ class AgentImageAdapter:
             if ref_image_objects:
                 # 自然言語での指示（参照画像の使い方を明確に）
                 natural_instruction = (
-                    "Please reflect the characters shown in the reference images above into the generated image exactly as they appear. "
-                    "Match all appearance details from the reference images: hair color, facial features, clothing, everything. "
-                    "Only change the pose and expression. "
-                    "DO NOT change hair color. DO NOT change clothing. DO NOT change facial features."
+                    "Please reflect the characters shown in the reference images above into the generated image. "
+                    "Maintain the character's key features (hair color, clothing style, face) while adapting them to the new pose and expression."
                 )
                 
                 # 構造化された指示
+                # 構造化された指示 (Defaults restored)
                 structured_instruction = (
-                    "CRITICAL RULES:\\n"
-                    "1. Character appearance: EXACTLY as shown in reference images\\n"
-                    "2. Hair color: DO NOT change (keep exact same color)\\n"
-                    "3. Clothing: DO NOT change (keep exact same outfit)\\n"
-                    "4. Face features: DO NOT change (keep exact same face)\\n"
-                    "5. Only change: pose and expression\\n"
-                    "6. NEGATIVE PROMPTS: different hair color, different clothing, different face\\n\\n"
+                    "RULES:\\n"
+                    "1. Character appearance: Match reference images significantly.\\n"
+                    "2. Hair/Eyes: Keep consistent with reference.\\n"
+                    "3. Clothing: Keep consistent with reference.\\n"
+                    "4. Expression: Adapt to the scene description.\\n"
                     f"{prompt}"
                 )
                 
-                # 参照画像を3回繰り返し、間に説明を挟む
+                # プロンプト構造: キャラクター参照 → 指示
                 contents = [
-                    *ref_image_objects,  # 1回目
-                    "These are the character designs to copy exactly.",
-                    *ref_image_objects,  # 2回目
-                    natural_instruction,
-                    *ref_image_objects,  # 3回目
-                    structured_instruction
+                    *ref_image_objects,  # キャラクター参照
+                    "CHARACTER REFERENCE: Use these designs exactly. " + natural_instruction,
                 ]
                 
-                print(f"    Generating with {len(ref_image_objects)} reference images (repeated 3x)")
+                # テキスト参照画像の生成（ローカルPython処理・コスト0）
+                has_dialogue = any(char.get("dialogue") for char in characters)
+                if has_dialogue:
+                    try:
+                        dialogue_text = next(char.get("dialogue") for char in characters if char.get("dialogue"))
+                        # 30文字程度で改行を入れる
+                        display_text = ""
+                        for i in range(0, len(dialogue_text), 20):
+                            display_text += dialogue_text[i:i+20] + "\n"
+                            
+                        text_ref_image = self._create_text_reference_image(display_text)
+                        
+                        contents.extend([
+                            text_ref_image,
+                            "TEXT LAYOUT REFERENCE (VISUAL GUIDE ONLY):",
+                            "The image above shows the TEXT CONTENT to write.",
+                            "DO NOT copy the white background or font style.",
+                            "ONLY copy the text characters EXACTLY as shown into the speech bubble.",
+                            "Write the text clearly inside the speech bubble."
+                        ])
+                        print(f"    Added text reference image for: {dialogue_text[:20]}...")
+                    except Exception as e:
+                        print(f"    Warning: Failed to create text ref image: {e}")
                 
-                # temperatureをさらに下げて一貫性を向上
+                contents.extend([
+                    structured_instruction,
+                    "REFERENCE IMAGES FOR CONFIRMATION:",
+                    *ref_image_objects   # 念押し
+                ])
+                
+                print(f"    Generating with {len(ref_image_objects)} character refs")
+                
+                # 適応的Temperature: テキスト描画の安定性を最優先
+                if has_dialogue:
+                    # テキストがある場合は極めて低いtemperatureを設定
+                    # ハルシネーション（ループ、繰り返し）を徹底的に抑える
+                    temperature = 0.1
+                else:
+                    temperature = 0.4  # テキストなし → 多少の創造性
+                
+                print(f"    Using adaptive temperature: {temperature}")
+                
                 response = self.image_model.generate_content(
                     contents,
                     generation_config={
-                        "temperature": 0.2,  # さらに低く（0.4 → 0.2）
+                        "temperature": temperature,
                     },
                     safety_settings={
                         "HARM_CATEGORY_DANGEROUS_CONTENT": "BLOCK_NONE",

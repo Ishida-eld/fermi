@@ -1,39 +1,68 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-venv/
-env/
-ENV/
+# --- Security & Secrets ---
+.env
+.env.local
+.env.*
+!.env.example
+*.pem
+*.key
 
-# Generated files
+# --- User Data & Generated Content ---
+jobs_data/
 generated_images/
 temp_assets/
-*.mp4
-*.mp3
-*.wav
+local_storage/
+assets/presets/
 
-# JSON outputs (regenerated each run)
+# --- Generated JSON Files (exclude specific ones, allow config templates if any) ---
 script.json
 segments.json
 image_generation_requests.json
+status_check_script.json
+test_job/
 
-# Test files
-test_*.py
-test_*.png
-test_*.mp4
-check_*.py
+# --- Config & Logs ---
+config.json
+*.log
+*.sqlite
+*.db
 
-# macOS
+# --- User Assets (Custom uploads) ---
+assets/chars/*/custom.png
+assets/bg/custom_override.png
+assets/bgm/*
+!assets/bgm/.keep
+
+# --- System & Dependencies ---
+__pycache__/
+*.py[cod]
+venv/
+env/
+node_modules/
 .DS_Store
-
-# IDE
 .vscode/
 .idea/
-*.swp
-*.swo
 
-# Logs
-*.log
+# --- Cloud / Deployment ---
+gcp-key.json
+service_account.json
+credentials.json
+
+# --- Temporary / Backup ---
+*.bak
+*.backup*
+dummy_*.png
+dummy_*.txt
+raw_script.txt
+test_script.txt
+
+
+
+# User Content / Generated Data
+jobs_data/
+config.json
+assets/chars/*/custom.png
+assets/bg/custom_override.png
+assets/bgm/default.mp3
+assets/bgm/default.wav
+*.DS_Store
+

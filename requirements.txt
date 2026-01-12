@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+python-multipart
+pydantic
+requests
+google-cloud-storage
+google-cloud-firestore
+google-cloud-logging
+google-cloud-texttospeech
+# Add other dependencies from original project if needed
+pydub
+moviepy
+Pillow
+openai
+google-generativeai
