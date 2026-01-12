@@ -10,12 +10,12 @@ class ScriptEngine:
         self.gemini_enabled = bool(api_key)
         if self.gemini_enabled:
             genai.configure(api_key=api_key)
-            # Revert to valid model, use flash-exp for speed/cost or pro for quality if available.
-            self.model = genai.GenerativeModel('gemini-2.0-flash-exp')
+            # Switch to reliable high-performance model (User Request: 2.5 Pro)
+            self.model = genai.GenerativeModel('gemini-2.5-pro')
         else:
             # Do NOT raise here: allow the service to run in degraded/offline mode
             # and fall back to placeholder/local generation where possible.
-            print("[ScriptEngine] Warning: GEMINI_API_KEY not set. Running in offline/placeholder mode.")
+            print("[ScriptEngine] Warning: GEMINI_API_KEY not set. Running in offline/placeholder mode.", flush=True)
             self.model = None
 
     def generate_script(self, source_text, target_chars=3500):
@@ -23,7 +23,7 @@ class ScriptEngine:
         Iteratively generate script to ensure length.
         target_chars: Total target characters for the script.
         """
-        print(f"Generating script for topic: '{source_text[:50]}...' (Target: {target_chars} chars)")
+        print(f"Generating script for topic: '{source_text[:50]}...' (Target: {target_chars} chars)", flush=True)
         
         # Load Character Config
         chars_config = {
@@ -134,13 +134,13 @@ Requirements:
    {'- Chapter 2: [Solution & Logic] Explain the mechanism/solution.' if num_chapters > 1 else ''}
    {'- Chapter 3: [Action Plan] The most important part. What to do starting/tomorrow.' if num_chapters > 2 else ''}
 
-Output JSON ONLY:
-{{
-  "title": "String",
+  "chapters": ["Chapter 1 Title"{', "Chapter 2 Title"' if num_chapters > 1 else ''}{', "Chapter 3 Title"' if num_chapters > 2 else ''}]
   "chapters": ["Chapter 1 Title"{', "Chapter 2 Title"' if num_chapters > 1 else ''}{', "Chapter 3 Title"' if num_chapters > 2 else ''}]
 }}
 """
-        response = self.model.generate_content(prompt)
+        print(f"Requesting outline from Gemini (Timeout: 120s)...", flush=True)
+        response = self.model.generate_content(prompt, request_options={"timeout": 120})
+        print(f"[DEBUG] Outline Response: {response.text[:200]}...", flush=True)
         return self._parse_json_response(response.text)
 
     def _generate_chapter_content(self, title, chapter_title, chapter_index, total_chapters, target_chars, total_target_chars, cameron_data, takeru_data):
@@ -228,7 +228,12 @@ Output JSON ONLY:
                     {"speaker": takeru_name, "line": tak_line, "background_theme": "Cyber"}
                 ]
 
-            response = self.model.generate_content(prompt)
+
+
+
+            print(f"Requesting chapter content from Gemini (Timeout: 120s)...", flush=True)
+            response = self.model.generate_content(prompt, request_options={"timeout": 120})
+            print(f"[DEBUG] Chapter Response: {response.text[:200]}...", flush=True)
             segments_data = self._parse_json_response(response.text)
             
             chapter_segments = []
@@ -265,8 +270,8 @@ Output JSON ONLY:
                 cleaned = cleaned.split("```")[1].split("```")[0].strip()
             return json.loads(cleaned)
         except Exception as e:
-            print(f"JSON Parse Error: {e}")
-            print(f"Text: {text[:100]}...")
+            print(f"JSON Parse Error: {e}", flush=True)
+            print(f"Text(Full): {text}", flush=True)
             return {}
 
 if __name__ == "__main__":

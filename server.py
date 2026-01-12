@@ -350,20 +350,21 @@ def run_pipeline(job_id: str, topic: str, script_content: str | None = None, sto
                     logger.error(f"Failed to upload artifacts to storage: {e}")
                     # Don't fail the job, just log
 
-                # Handle Images & Video URLs (Local/Static serving - Backward Compatibility/Local Dev)
-                video_url = ""
-                if output_file and os.path.exists(output_file):
-                    rel_path = os.path.relpath(output_file, JOBS_DIR).replace(os.sep, '/')
-                    video_url = f"/jobs_data/{rel_path}"
-                    updated_result["video_url"] = video_url
+                # Handle Images & Video URLs
+                # Only use local paths if GCS upload failed (i.e. if keys are not already set)
                 
-                image_urls = []
-                images = output_json.get("images", [])
-                for img_path in images:
-                    if os.path.exists(img_path):
-                         rel_path = os.path.relpath(img_path, JOBS_DIR).replace(os.sep, '/')
-                         image_urls.append(f"/jobs_data/{rel_path}")
-                updated_result["image_urls"] = image_urls
+                if "video_url" not in updated_result and output_file and os.path.exists(output_file):
+                    rel_path = os.path.relpath(output_file, JOBS_DIR).replace(os.sep, '/')
+                    updated_result["video_url"] = f"/jobs_data/{rel_path}"
+                
+                if "image_urls" not in updated_result:
+                    image_urls = []
+                    images = output_json.get("images", [])
+                    for img_path in images:
+                        if os.path.exists(img_path):
+                             rel_path = os.path.relpath(img_path, JOBS_DIR).replace(os.sep, '/')
+                             image_urls.append(f"/jobs_data/{rel_path}")
+                    updated_result["image_urls"] = image_urls
                 
                 # 3. Update DB
                 db.update_job(job_id, {
